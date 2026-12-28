@@ -48,7 +48,18 @@ async def pdf_to_docx(file: UploadFile = File(...)):
     try:
         cv = Converter(str(src))
         try:
-            cv.convert(str(out), start=0, end=None)
+            # CV/resume PDFs often contain aligned text blocks that can be
+            # incorrectly inferred as borderless tables. Disable stream-table
+            # inference while retaining detection of visibly bordered tables.
+            cv.convert(
+                str(out),
+                start=0,
+                end=None,
+                parse_lattice_table=True,
+                parse_stream_table=False,
+                list_not_table=True,
+                multi_processing=False,
+            )
         finally:
             cv.close()
         if not out.exists() or out.stat().st_size == 0:
