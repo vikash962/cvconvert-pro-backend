@@ -2,6 +2,7 @@ import os
 import subprocess
 import tempfile
 import uuid
+import re
 from pathlib import Path
 
 import fitz  # PyMuPDF
@@ -48,20 +49,21 @@ async def save_upload(file: UploadFile, suffix: str) -> Path:
     return p
 
 
-def _font_size(line, default=10.0):
-    sizes = [span.get("size", default) for span in line.get("spans", []) if span.get("text", "").strip()]
-    return max(6.0, min(28.0, sum(sizes) / len(sizes))) if sizes else default
-
-
-def _line_text(line):
-    return "".join(span.get("text", "") for span in line.get("spans", []))
+def _span_color(span):
+    color = span.get("color", 0)
+    try:
+        return RGBColor((color >> 16) & 255, (color >> 8) & 255, color & 255)
+    except Exception:
+        return None
 
 
 def pdf_to_editable_docx(pdf_path: Path, docx_path: Path):
-    """Rebuild PDF text as editable Word paragraphs, not inferred tables.
+    """Convert text PDFs into editable Word paragraphs without coordinate-derived indents.
 
-    This layout-first path uses PDF text coordinates and font spans. It is intended
-    for text-based PDFs; scanned PDFs need OCR and are not silently image-wrapped.
+    The previous implementation mapped each PDF x-coordinate to a Word paragraph
+    indent. That made right-aligned date text collapse into a very narrow column.
+    This version preserves reading order and typography, but uses the full writable
+    page width. It deliberately does not invent tables from PDF coordinates.
     """
     pdf = fitz.open(pdf_path)
     if pdf.is_encrypted:
@@ -72,66 +74,79 @@ def pdf_to_editable_docx(pdf_path: Path, docx_path: Path):
         raise ValueError("This PDF has no selectable text. Scanned PDF OCR is not enabled yet.")
 
     doc = Document()
-    section = doc.sections[0]
-    section.top_margin = Inches(0.32)
-    section.bottom_margin = Inches(0.32)
-    section.left_margin = Inches(0.32)
-    section.right_margin = Inches(0.32)
     normal = doc.styles["Normal"]
     normal.font.name = "Arial"
-    normal.font.size = Pt(8.5)
+    normal.font.size = Pt(9)
     normal.paragraph_format.space_before = Pt(0)
-    normal.paragraph_format.space_after = Pt(0)
+    normal.paragraph_format.space_after = Pt(1.5)
     normal.paragraph_format.line_spacing = 1.0
+
+    date_only = re.compile(
+        r"^(January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{4}\s*[-–]\s*"
+        r"(?:(January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{4}|Present)$",
+        re.I,
+    )
 
     for page_index, page in enumerate(pdf):
         if page_index:
             doc.add_page_break()
-        page_width = float(page.rect.width)
-        # Use text blocks and their original vertical order. No tables are created.
+        section = doc.sections[-1]
+        section.page_width = Inches(float(page.rect.width) / 72)
+        section.page_height = Inches(float(page.rect.height) / 72)
+        section.top_margin = Inches(0.48)
+        section.bottom_margin = Inches(0.48)
+        section.left_margin = Inches(0.55)
+        section.right_margin = Inches(0.55)
+
         blocks = page.get_text("dict", sort=True).get("blocks", [])
-        line_items = []
+        lines = []
         for block in blocks:
             if "lines" not in block:
                 continue
             for line in block["lines"]:
-                text = _line_text(line)
-                if not text.strip():
-                    continue
-                bbox = line.get("bbox", block.get("bbox", (36, 36, page_width - 36, 48)))
-                line_items.append((bbox[1], bbox[0], bbox[2], line, text))
+                spans = [s for s in line.get("spans", []) if s.get("text", "")]
+                text = "".join(s.get("text", "") for s in spans).strip()
+                if text:
+                    lines.append((float(line["bbox"][1]), float(line["bbox"][0]), spans, text))
+        lines.sort(key=lambda item: (round(item[0], 1), item[1]))
 
-        line_items.sort(key=lambda item: (round(item[0], 1), item[1]))
-        for y0, x0, x1, line, text in line_items:
-            p = doc.add_paragraph()
-            # Translate PDF horizontal placement into editable paragraph indentation.
-            p.paragraph_format.left_indent = Pt(max(0, min(420, x0 - 30)))
-            p.paragraph_format.right_indent = Pt(max(0, min(180, page_width - x1 - 24)))
-            p.paragraph_format.space_before = Pt(0)
-            p.paragraph_format.space_after = Pt(0)
-            p.paragraph_format.line_spacing = 0.9
-            p.paragraph_format.keep_together = True
-
-            spans = line.get("spans", [])
+        pending_bullet = False
+        for y, x, spans, text in lines:
+            # Some PDFs place the bullet glyph in its own text line/block.
+            # Attach that marker to the next text line instead of creating a dot-only paragraph.
+            if re.fullmatch(r"[•●▪‣]\s*", text):
+                pending_bullet = True
+                continue
+            bullet = pending_bullet or bool(re.match(r"^[•●▪‣]\s*", text))
+            pending_bullet = False
+            clean_text = re.sub(r"^[•●▪‣]\s*", "", text) if re.match(r"^[•●▪‣]\s*", text) else text
+            p = doc.add_paragraph(style="List Bullet" if bullet else "Normal")
+            fmt = p.paragraph_format
+            fmt.left_indent = Inches(0.22) if bullet else Pt(0)
+            fmt.first_line_indent = Inches(-0.12) if bullet else Pt(0)
+            fmt.right_indent = Pt(0)
+            fmt.space_before = Pt(0)
+            fmt.space_after = Pt(1.5)
+            fmt.line_spacing = 1.0
+            fmt.keep_together = True
+            if date_only.match(clean_text):
+                p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+            # Preserve source run styling while avoiding source-coordinate indents.
             for span in spans:
                 value = span.get("text", "")
+                if re.match(r"^[•●▪‣]\s*", value):
+                    value = re.sub(r"^[•●▪‣]\s*", "", value, count=1)
                 if not value:
                     continue
                 run = p.add_run(value)
                 run.font.name = "Arial"
-                run.font.size = Pt(_font_size({"spans": [span]}) * 0.9)
+                run.font.size = Pt(max(7, min(14, float(span.get("size", 9)) * 0.88)))
                 flags = int(span.get("flags", 0))
                 run.bold = bool(flags & 16)
                 run.italic = bool(flags & 2)
-                color = span.get("color", 0)
-                if color not in (None, 0):
-                    try:
-                        run.font.color.rgb = RGBColor((color >> 16) & 255, (color >> 8) & 255, color & 255)
-                    except Exception:
-                        pass
-        # Keep page dimensions close to the source PDF's page size.
-        section.page_width = Inches(float(page.rect.width) / 72)
-        section.page_height = Inches(float(page.rect.height) / 72)
+                color = _span_color(span)
+                if color:
+                    run.font.color.rgb = color
     pdf.close()
     doc.save(docx_path)
 
