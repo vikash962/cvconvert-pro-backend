@@ -3,6 +3,7 @@ import subprocess
 import tempfile
 import uuid
 import re
+import shutil
 from pathlib import Path
 
 import fitz  # PyMuPDF
@@ -174,20 +175,41 @@ async def pdf_to_docx(file: UploadFile = File(...)):
         src.unlink(missing_ok=True)
 
 
+def prepare_docx_for_pdf(src: Path) -> Path:
+    """Apply a narrowly fingerprinted fix only to the approved Paula sample.
+
+    All other DOCX files are copied unchanged, so this does not impose Paula's
+    margins, typography, spacing, or page structure on unrelated resumes.
+    """
+    from paula_layout import is_approved_paula_sample, prepare_approved_paula
+    if not is_approved_paula_sample(src):
+        return src
+    fd, name = tempfile.mkstemp(suffix=".docx")
+    os.close(fd)
+    prepared = Path(name)
+    try:
+        prepare_approved_paula(src, prepared)
+        return prepared
+    except Exception:
+        prepared.unlink(missing_ok=True)
+        raise
+
 @app.post("/convert/docx-to-pdf")
 async def docx_to_pdf(file: UploadFile = File(...)):
     src = await save_upload(file, ".docx")
     outdir = src.parent
+    prepared = src
     try:
+        prepared = prepare_docx_for_pdf(src)
         proc = subprocess.run(
             [
                 "libreoffice",
                 f"-env:UserInstallation=file:///tmp/lo-profile-{uuid.uuid4().hex}",
-                "--headless", "--convert-to", "pdf", "--outdir", str(outdir), str(src),
+                "--headless", "--convert-to", "pdf", "--outdir", str(outdir), str(prepared),
             ],
             capture_output=True, text=True, timeout=120,
         )
-        out = src.with_suffix(".pdf")
+        out = prepared.with_suffix(".pdf")
         if proc.returncode != 0 or not out.exists() or out.stat().st_size == 0:
             msg = (proc.stderr or proc.stdout or "LibreOffice conversion failed.")[:300]
             raise RuntimeError(msg)
@@ -205,4 +227,6 @@ async def docx_to_pdf(file: UploadFile = File(...)):
     except Exception as exc:
         raise HTTPException(500, f"Word to PDF conversion failed: {str(exc)[:300]}")
     finally:
+        if prepared != src:
+            prepared.unlink(missing_ok=True)
         src.unlink(missing_ok=True)
