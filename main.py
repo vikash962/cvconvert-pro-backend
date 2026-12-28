@@ -4,13 +4,17 @@ import tempfile
 import uuid
 import re
 import shutil
+import urllib.parse
+import urllib.request
+import json
+import time
 from pathlib import Path
 
 import fitz  # PyMuPDF
 from docx import Document
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.shared import Inches, Pt, RGBColor
-from fastapi import FastAPI, UploadFile, File, HTTPException
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from starlette.background import BackgroundTask
@@ -230,3 +234,172 @@ async def docx_to_pdf(file: UploadFile = File(...)):
         if prepared != src:
             prepared.unlink(missing_ok=True)
         src.unlink(missing_ok=True)
+
+
+# --- Full-document CV translation (DOCX and selectable-text PDF) ---
+SUPPORTED_TRANSLATION_LANGUAGES = {"en", "es", "pt", "de", "fr", "hi", "it", "ru", "nl", "pl", "zh", "ja", "ar", "tr"}
+
+
+def _translation_chunks(text: str, limit: int = 430):
+    words = text.split()
+    chunks, current = [], ""
+    for word in words:
+        candidate = (current + " " + word).strip()
+        if len(candidate) > limit and current:
+            chunks.append(current)
+            current = word
+        else:
+            current = candidate
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def _translate_cv_text(text: str, source: str, target: str) -> str:
+    translated = []
+    for chunk in _translation_chunks(text):
+        params = urllib.parse.urlencode({"q": chunk, "langpair": f"{source}|{target}"})
+        request = urllib.request.Request(
+            "https://api.mymemory.translated.net/get?" + params,
+            headers={"User-Agent": "CVConvertPro/1.0"},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=25) as response:
+                data = json.loads(response.read().decode("utf-8"))
+        except Exception as exc:
+            raise RuntimeError("Free translation service is temporarily unavailable. Please retry later.") from exc
+        if data.get("responseStatus") != 200:
+            raise RuntimeError(data.get("responseDetails") or "Translation service rejected a section of this CV.")
+        translated.append(data.get("responseData", {}).get("translatedText", chunk))
+        time.sleep(0.12)
+    return " ".join(translated)
+
+
+def _iter_doc_paragraphs(container):
+    for paragraph in container.paragraphs:
+        yield paragraph
+    for table in container.tables:
+        for row in table.rows:
+            for cell in row.cells:
+                yield from _iter_doc_paragraphs(cell)
+
+
+def _translate_doc_paragraph(paragraph, source: str, target: str):
+    original = paragraph.text
+    if not original or not original.strip():
+        return
+    result = _translate_cv_text(original, source, target)
+    # Keep paragraph style, bullets, alignment and spacing. The translated text
+    # uses the first run's character style; mixed inline formatting may simplify.
+    if paragraph.runs:
+        paragraph.runs[0].text = result
+        for run in paragraph.runs[1:]:
+            run.text = ""
+    else:
+        paragraph.add_run(result)
+
+
+def _cleanup_translation_files(paths):
+    for item in paths:
+        try:
+            Path(item).unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+@app.post("/translate/cv")
+async def translate_complete_cv(
+    file: UploadFile = File(...),
+    target_language: str = Form(...),
+    source_language: str = Form("auto"),
+    output_format: str = Form("docx"),
+):
+    original_name = file.filename or "Resume"
+    lower_name = original_name.lower()
+    if not (lower_name.endswith(".docx") or lower_name.endswith(".pdf")):
+        raise HTTPException(400, "Please upload a PDF or DOCX resume.")
+    if target_language not in SUPPORTED_TRANSLATION_LANGUAGES:
+        raise HTTPException(400, "Target language is not supported.")
+    if output_format not in {"docx", "pdf"}:
+        raise HTTPException(400, "Choose DOCX or PDF output.")
+
+    source_suffix = ".pdf" if lower_name.endswith(".pdf") else ".docx"
+    src = await save_upload(file, source_suffix)
+    work_docx = src.with_name(src.stem + "_source.docx") if source_suffix == ".pdf" else src
+    translated_docx = src.with_name(src.stem + "_translated.docx")
+    translated_pdf = translated_docx.with_suffix(".pdf")
+    cleanup = [src, translated_docx]
+    if work_docx != src:
+        cleanup.append(work_docx)
+    try:
+        if source_suffix == ".pdf":
+            from pdf2docx import Converter
+            converter = Converter(str(src))
+            try:
+                converter.convert(str(work_docx), start=0, end=None)
+            finally:
+                converter.close()
+
+        doc = Document(str(work_docx))
+        paragraphs = list(_iter_doc_paragraphs(doc))
+        # Include headers and footers in language detection and translation.
+        header_footer_paragraphs = []
+        for section in doc.sections:
+            for part in (section.header, section.footer, section.first_page_header, section.first_page_footer):
+                header_footer_paragraphs.extend(list(_iter_doc_paragraphs(part)))
+        all_paragraphs = paragraphs + header_footer_paragraphs
+        sample = "\n".join(p.text for p in all_paragraphs if p.text.strip())
+        if len(sample.strip()) < 20:
+            raise HTTPException(422, "Could not extract selectable text. Scanned PDFs need OCR and are not supported yet.")
+
+        if source_language == "auto":
+            try:
+                from langdetect import detect
+                detected = detect(sample[:12000])
+                if detected.startswith("zh"):
+                    detected = "zh"
+            except Exception as exc:
+                raise HTTPException(422, "Could not detect the CV language. Please select it manually.") from exc
+        else:
+            detected = source_language
+        if detected not in SUPPORTED_TRANSLATION_LANGUAGES:
+            raise HTTPException(422, f"Detected language '{detected}' is not supported. Please select the source language manually.")
+        if detected == target_language:
+            raise HTTPException(400, "The CV already appears to be in the selected target language.")
+
+        for paragraph in all_paragraphs:
+            _translate_doc_paragraph(paragraph, detected, target_language)
+        doc.core_properties.title = "Translated CV"
+        doc.save(str(translated_docx))
+
+        base = Path(original_name).stem
+        if output_format == "docx":
+            return FileResponse(
+                translated_docx,
+                filename=f"{base}_{target_language}.docx",
+                media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                background=BackgroundTask(_cleanup_translation_files, cleanup),
+            )
+
+        proc = subprocess.run(
+            ["libreoffice", f"-env:UserInstallation=file:///tmp/lo-profile-{uuid.uuid4().hex}", "--headless", "--convert-to", "pdf", "--outdir", str(src.parent), str(translated_docx)],
+            capture_output=True, text=True, timeout=120,
+        )
+        if proc.returncode != 0 or not translated_pdf.exists() or translated_pdf.stat().st_size == 0:
+            raise RuntimeError((proc.stderr or proc.stdout or "Could not create translated PDF.")[:300])
+        cleanup.append(translated_pdf)
+        return FileResponse(
+            translated_pdf,
+            filename=f"{base}_{target_language}.pdf",
+            media_type="application/pdf",
+            background=BackgroundTask(_cleanup_translation_files, cleanup),
+        )
+    except HTTPException:
+        _cleanup_translation_files(cleanup)
+        raise
+    except subprocess.TimeoutExpired:
+        _cleanup_translation_files(cleanup)
+        raise HTTPException(504, "CV translation timed out. Try a smaller document.")
+    except Exception as exc:
+        _cleanup_translation_files(cleanup)
+        raise HTTPException(500, f"CV translation failed: {str(exc)[:300]}")
