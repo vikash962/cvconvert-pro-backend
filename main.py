@@ -237,7 +237,12 @@ async def docx_to_pdf(file: UploadFile = File(...)):
 
 
 # --- Full-document CV translation (DOCX and selectable-text PDF) ---
-SUPPORTED_TRANSLATION_LANGUAGES = {"en", "es", "pt", "de", "fr", "hi", "it", "ru", "nl", "pl", "zh", "ja", "ar", "tr"}
+SUPPORTED_TRANSLATION_LANGUAGES = {
+    "en", "es", "pt", "de", "fr", "hi", "it", "ru", "nl", "pl", "zh", "ja", "ar", "tr",
+    "bn", "bg", "hr", "cs", "da", "fi", "el", "gu", "he", "hu", "id", "kn", "ko", "ml",
+    "mr", "ms", "no", "fa", "pa", "ro", "sr", "sk", "sl", "sw", "sv", "tl", "ta", "te",
+    "th", "uk", "ur", "vi",
+}
 
 
 def _translation_chunks(text: str, limit: int = 430):
@@ -355,9 +360,15 @@ async def translate_complete_cv(
         if source_language == "auto":
             try:
                 from langdetect import detect
-                detected = detect(sample[:12000])
-                if detected.startswith("zh"):
-                    detected = "zh"
+                detected = detect(sample[:12000]).lower().replace("_", "-")
+                # langdetect can return regional/legacy tags; normalize them to
+                # the language codes exposed by the CV Convertor selectors.
+                detected = {
+                    "zh-cn": "zh", "zh-tw": "zh", "zh-hans": "zh", "zh-hant": "zh",
+                    "iw": "he", "in": "id", "no-nyn": "no", "fil": "tl",
+                }.get(detected, detected)
+                if "-" in detected:
+                    detected = detected.split("-", 1)[0]
             except Exception as exc:
                 raise HTTPException(422, "Could not detect the CV language. Please select it manually.") from exc
         else:
