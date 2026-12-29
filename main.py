@@ -6,7 +6,6 @@ import re
 import shutil
 import urllib.parse
 import urllib.request
-import urllib.error
 import json
 import time
 from pathlib import Path
@@ -262,55 +261,20 @@ def _translation_chunks(text: str, limit: int = 430):
 
 
 def _translate_cv_text(text: str, source: str, target: str) -> str:
-    """Translate text with MyMemory and return actionable provider errors.
-
-    Set MYMEMORY_EMAIL in the Render environment to associate requests with an
-    email address and obtain the provider's higher daily free quota. This is not
-    an API key. The variable is optional.
-    """
     translated = []
-    email = os.getenv("MYMEMORY_EMAIL", "").strip()
     for chunk in _translation_chunks(text):
-        query = {"q": chunk, "langpair": f"{source}|{target}"}
-        if email:
-            query["de"] = email
-        params = urllib.parse.urlencode(query)
+        params = urllib.parse.urlencode({"q": chunk, "langpair": f"{source}|{target}"})
         request = urllib.request.Request(
             "https://api.mymemory.translated.net/get?" + params,
-            headers={"User-Agent": "CVConvertPro/1.1 (resume translation)"},
+            headers={"User-Agent": "CVConvertPro/1.0"},
         )
-        data = None
-        last_error = None
-        for attempt in range(3):
-            try:
-                with urllib.request.urlopen(request, timeout=30) as response:
-                    data = json.loads(response.read().decode("utf-8"))
-                break
-            except urllib.error.HTTPError as exc:
-                body = exc.read().decode("utf-8", errors="replace")[:500]
-                if exc.code == 429:
-                    raise RuntimeError(
-                        "MyMemory free translation quota/rate limit reached (HTTP 429). "
-                        "Set MYMEMORY_EMAIL in Render Environment or retry after the quota resets."
-                    ) from exc
-                if exc.code >= 500 and attempt < 2:
-                    last_error = exc
-                    time.sleep(1.5 * (attempt + 1))
-                    continue
-                raise RuntimeError(f"MyMemory translation service returned HTTP {exc.code}: {body}") from exc
-            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
-                last_error = exc
-                if attempt < 2:
-                    time.sleep(1.5 * (attempt + 1))
-                    continue
-                raise RuntimeError(
-                    f"Could not reach MyMemory translation service after 3 attempts: {exc}"
-                ) from exc
-        if data is None:
-            raise RuntimeError(f"MyMemory translation service unavailable: {last_error}")
+        try:
+            with urllib.request.urlopen(request, timeout=25) as response:
+                data = json.loads(response.read().decode("utf-8"))
+        except Exception as exc:
+            raise RuntimeError("Free translation service is temporarily unavailable. Please retry later.") from exc
         if data.get("responseStatus") != 200:
-            details = data.get("responseDetails") or "Translation service rejected a section of this CV."
-            raise RuntimeError(f"MyMemory response {data.get('responseStatus')}: {details}")
+            raise RuntimeError(data.get("responseDetails") or "Translation service rejected a section of this CV.")
         translated.append(data.get("responseData", {}).get("translatedText", chunk))
         time.sleep(0.12)
     return " ".join(translated)
